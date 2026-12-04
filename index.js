@@ -2,6 +2,7 @@
 //  1. 上下文用量统计（输入框上方的进度条 + 详情面板 + /ctx）
 //  2. 手动 / 自动压缩上下文（旧消息 → 摘要 + 隐藏，可撤销，/compact）
 //  3. 防误滑：屏蔽"在消息上横向滑动触发重新生成"，箭头点击不受影响
+//  4. 回复定位：AI 回复完自动回到这条回复的开头（或输出时就停在开头）
 
 import { COLORS, fmt, renderDetails, thresholdOf, parseThreshold } from './ui.js';
 
@@ -41,6 +42,7 @@ const defaults = {
     refreshOnOpen: true,
     swipeGuard: 'generate', // off | generate | all
     swipeToast: true,
+    jumpToHead: 'end', // off | end（输出完跳到开头） | pin（输出时停在开头）
     keepMessages: 10,
     summaryWords: 1000,
     summaryResponseLength: 2000,
@@ -672,6 +674,117 @@ function installSwipeGuard() {
     window.addEventListener('swiped-right', handler, true);
 }
 
+// ---------- 4. 回复定位到开头 ----------
+// 原版在流式输出时一直把聊天拉到最底部，长回复读完还得手动往上翻到第一行。
+//  end：输出完成后，如果还停在底部，就跳回本轮第一条回复的开头。
+//  pin：输出过程中，回复开头一到屏幕顶就停住，后面的内容在下方继续生成。
+// 用户在本轮里自己动过滚动（滚轮/触摸/拖滚动条/翻页键），就不再干预。
+
+const HEAD_GAP = 6;
+const HEAD_HOLD_MS = 1500;
+const NO_HEAD_TYPES = new Set(['quiet', 'impersonate', 'continue']);
+const NAV_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
+
+let headRound = null; // { startLen, anchor, group, released }
+let headHold = null;  // { anchor, until, released } 跳转后短暂挡住其他"滚到底部"
+let headTimer = null;
+
+const chatEl = () => document.getElementById('chat');
+
+function headAnchor(round) {
+    const chat = ctx().chat;
+    if (!Array.isArray(chat)) return null;
+    const ok = i => chat[i] && !chat[i].is_user && !chat[i].is_system;
+    if (round.anchor != null) return ok(round.anchor) ? round.anchor : null;
+    for (let i = round.startLen; i < chat.length; i++) {
+        if (ok(i)) return (round.anchor = i);
+    }
+    return null;
+}
+
+/** 把第 index 条消息的开头放到聊天区顶部；开头本来就在屏幕内时不动。 */
+function scrollToHead(index) {
+    const chat = chatEl();
+    const mes = chat?.querySelector(`.mes[mesid="${index}"]`);
+    if (!mes) return false;
+    const delta = mes.getBoundingClientRect().top - chat.getBoundingClientRect().top - HEAD_GAP;
+    if (delta >= -1) return false;
+    chat.scrollTop += delta;
+    return true;
+}
+
+function nearBottom() {
+    const chat = chatEl();
+    return Boolean(chat) && chat.scrollHeight - chat.clientHeight - chat.scrollTop < 80;
+}
+
+function beginHeadRound(type, { group = false } = {}) {
+    clearTimeout(headTimer);
+    headHold = null;
+    // 群聊里每个角色都会触发一次 GENERATION_STARTED，整轮只认第一条回复。
+    if (!group && headRound?.group) return;
+    if (settings().jumpToHead === 'off' || NO_HEAD_TYPES.has(type) || !hasChat()) {
+        headRound = null;
+        return;
+    }
+    const chat = ctx().chat;
+    const last = chat.length - 1;
+    // swipe / regenerate 是在原来那条回复上重新生成
+    const reuse = (type === 'swipe' || type === 'regenerate') && chat[last] && !chat[last].is_user;
+    headRound = { startLen: chat.length, anchor: reuse ? last : null, group, released: false };
+}
+
+function finishHeadRound() {
+    const round = headRound;
+    headRound = null;
+    const mode = settings().jumpToHead;
+    if (!round || mode === 'off') return;
+    const chatId = ctx().getCurrentChatId?.();
+    clearTimeout(headTimer);
+    // 原版最后一次"滚到底部"排在下一帧，等它执行完再跳
+    headTimer = setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (headRound || ctx().getCurrentChatId?.() !== chatId) return;
+        const anchor = headAnchor(round);
+        if (anchor == null) return;
+        if (mode === 'pin' ? round.released : !nearBottom()) return;
+        scrollToHead(anchor);
+        headHold = { anchor, until: Date.now() + HEAD_HOLD_MS, released: false };
+    })), 30);
+}
+
+function releaseHead() {
+    if (headRound) headRound.released = true;
+    if (headHold) headHold.released = true;
+}
+
+function installHeadAnchor() {
+    // scroll 不冒泡，但能在 document 的捕获阶段收到；这里先于原版的 #chat 滚动监听执行，
+    // 所以原版会看到"不在底部"，自动停止跟随。
+    document.addEventListener('scroll', (e) => {
+        if (!(e.target instanceof Element) || e.target.id !== 'chat') return;
+        if (headRound && !headRound.released && settings().jumpToHead === 'pin') {
+            const anchor = headAnchor(headRound);
+            if (anchor != null) scrollToHead(anchor);
+        } else if (headHold && !headHold.released) {
+            if (Date.now() > headHold.until) headHold = null;
+            else scrollToHead(headHold.anchor);
+        }
+    }, { capture: true, passive: true });
+
+    const inChat = e => e.target instanceof Element && Boolean(e.target.closest('#chat'));
+    for (const type of ['wheel', 'touchstart']) {
+        document.addEventListener(type, (e) => { if (inChat(e)) releaseHead(); }, { capture: true, passive: true });
+    }
+    // 直接点在 #chat 本身上 = 拖滚动条
+    document.addEventListener('pointerdown', (e) => { if (e.target === chatEl()) releaseHead(); }, { capture: true, passive: true });
+    document.addEventListener('keydown', (e) => {
+        if (!NAV_KEYS.has(e.key)) return;
+        const t = e.target;
+        if (t instanceof Element && t.closest('input, textarea, select, [contenteditable="true"]')) return;
+        releaseHead();
+    }, { capture: true });
+}
+
 // ---------- 设置面板 ----------
 
 function settingsHtml() {
@@ -679,7 +792,7 @@ function settingsHtml() {
 <div class="ctxkit_settings">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>Context Kit · 上下文统计 / 压缩 / 防误滑</b>
+      <b>Context Kit · 上下文统计 / 压缩 / 防误滑 / 回复定位</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -742,6 +855,16 @@ function settingsHtml() {
         </select>
       </label>
       <label class="checkbox_label"><input type="checkbox" data-key="swipeToast"> 拦截时弹出提示</label>
+
+      <h4>回复定位</h4>
+      <label>AI 回复之后
+        <select class="text_pole" data-key="jumpToHead">
+          <option value="end">输出完成后跳到这条回复的开头</option>
+          <option value="pin">输出时就停在开头，内容在下方继续生成</option>
+          <option value="off">不处理（原版：停在最底部）</option>
+        </select>
+      </label>
+      <small>输出过程中自己滚动过聊天，就不会再跳。</small>
     </div>
   </div>
 </div>`;
@@ -848,10 +971,12 @@ function init() {
     bindSettings();
     registerCommands();
     installSwipeGuard();
+    installHeadAnchor();
 
     es.on(et.GENERATION_STARTED, (type, _opts, dryRun) => {
         armed = { type, dryRun: Boolean(dryRun) };
         if (!dryRun && type !== 'quiet') realGenerating = true;
+        if (!dryRun) beginHeadRound(type);
     });
     // 只有主生成流程（含 dry-run）会发 GENERATE_AFTER_DATA；generateRaw / 本插件自己的总结请求不会。
     es.on(et.GENERATE_AFTER_DATA, (data, dryRun) => {
@@ -860,11 +985,22 @@ function init() {
         if (!a || a.type === 'quiet') return;
         pendingMeasure = measure(data, Boolean(dryRun)).catch(e => console.warn(LOG, 'measure failed', e));
     });
-    es.on(et.GENERATION_ENDED, () => { onGenerationEnded(); });
+    es.on(et.GENERATION_ENDED, () => {
+        onGenerationEnded();
+        if (!headRound?.group) finishHeadRound();
+    });
+    // 群聊：整轮所有角色说完才算结束（旧版本没有这两个事件时，退回按单次生成处理）
+    if (et.GROUP_WRAPPER_STARTED && et.GROUP_WRAPPER_FINISHED) {
+        es.on(et.GROUP_WRAPPER_STARTED, (e) => beginHeadRound(e?.type, { group: true }));
+        es.on(et.GROUP_WRAPPER_FINISHED, () => finishHeadRound());
+    }
     es.on(et.GENERATION_STOPPED, () => { realGenerating = false; });
     es.on(et.CHAT_CHANGED, () => {
         lastUsage = null;
         realGenerating = false;
+        headRound = null;
+        headHold = null;
+        clearTimeout(headTimer);
         applyInjection();
         renderBar();
         if (settings().refreshOnOpen && hasChat()) scheduleRefresh(1200);

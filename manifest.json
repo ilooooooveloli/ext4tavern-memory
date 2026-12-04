@@ -1,12 +1,12 @@
 {
-    "display_name": "Context Kit（上下文统计 / 压缩 / 防误滑）",
+    "display_name": "Context Kit（上下文统计 / 压缩 / 防误滑 / 回复定位）",
     "loading_order": 100,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "ext4tavern",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "homePage": "https://github.com/ilooooooveloli/ext4tavern-memory",
     "auto_update": false
 }

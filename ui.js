@@ -119,6 +119,8 @@ function settingsSection(m) {
             <div class="ctxkit_sgroup">防误滑</div>
             ${line('消息上的横向滑动', sel('swipeGuard', [['generate', '禁止滑动生成'], ['all', '全部禁用'], ['off', '不拦截']]))}
             ${line('拦截时提示', tog('swipeToast'))}
+            <div class="ctxkit_sgroup">回复定位</div>
+            ${line('AI 回复之后', sel('jumpToHead', [['end', '完成后跳到开头'], ['pin', '输出时停在开头'], ['off', '停在底部']]), '自己滚动过就不跳')}
             <div class="ctxkit_hint">总结提示词、摘要注入位置等高级设置在 扩展 → Context Kit。</div>
         </div>
     </details>`;
