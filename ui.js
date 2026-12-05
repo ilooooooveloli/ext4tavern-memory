@@ -78,6 +78,73 @@ export function computeSegments(u, auto) {
     return { parts, reserve: u.reserve, buffer, free, threshold, untilThreshold: threshold - u.used };
 }
 
+/** 一条回复上记录的缓存用量；缺失或数字不合理 = 未知（不是 0%）。 */
+export function readPromptCache(message) {
+    const c = message?.extra?.prompt_cache;
+    const input = Number(c?.input_tokens);
+    const cached = Number(c?.cached_tokens);
+    if (!(input > 0) || !Number.isFinite(cached) || cached < 0 || cached > input) return null;
+    return { input, cached };
+}
+
+/**
+ * 汇总当前聊天的提示词缓存命中情况。数据来自 TauriTavern 写在每条回复上的 extra.prompt_cache
+ * （= 产生这条回复的那次请求）。命中率按 token 加权：Σ命中 / Σ输入。
+ * @param {object[]} chat
+ * @param {number} recentN 最近多少次请求参与"最近"统计和趋势图
+ */
+export function computeCacheStats(chat, recentN = 20) {
+    const points = [];
+    let last = null;
+    let lastSeen = false;
+    for (let i = (chat?.length ?? 0) - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (!m || m.is_user) continue;
+        const pc = readPromptCache(m);
+        // "上次请求"只看最新一条 AI 回复；它没有数据就是未知，不拿更早的冒充。
+        if (!lastSeen && !m.is_system) {
+            lastSeen = true;
+            last = pc ? { index: i, ...pc } : null;
+        }
+        if (pc) points.push({ index: i, ...pc });
+    }
+    if (!points.length) return null;
+    points.reverse();
+    const sum = arr => arr.reduce((a, p) => ({ input: a.input + p.input, cached: a.cached + p.cached }), { input: 0, cached: 0 });
+    const recent = points.slice(-recentN);
+    return { last, recent: { n: recent.length, ...sum(recent) }, all: { n: points.length, ...sum(points) }, trend: recent };
+}
+
+export function rateOf(x) {
+    return x && x.input > 0 ? x.cached / x.input : null;
+}
+
+export function fmtRate(r) {
+    return r == null ? '—' : `${Math.round(r * 100)}%`;
+}
+
+function cacheSection(cache) {
+    const title = '<div class="ctxkit_sgroup ctxkit_cache_title">提示词缓存</div>';
+    if (!cache) {
+        return `${title}<div class="ctxkit_hint">这个聊天里还没有缓存数据。需要 TauriTavern 2.3 以上，并且服务商在响应里返回缓存用量（Claude 要先在 API 设置里开启"提示词缓存"）。</div>`;
+    }
+    const line = (label, x, hint) => `<div class="ctxkit_r" title="${escapeHtml(hint)}">
+        <i class="ctxkit_sw" style="--c:${COLORS.summary}"></i><span class="ctxkit_nm">${label}</span>
+        <span class="ctxkit_v">${x ? `${fmt(x.cached)} / ${fmt(x.input)}` : '未返回'}</span><span class="ctxkit_p">${fmtRate(rateOf(x))}</span></div>`;
+    const bars = cache.trend.map(p => {
+        const r = p.cached / p.input;
+        return `<i title="#${p.index} · ${fmtRate(r)}（${fmt(p.cached)} / ${fmt(p.input)}）" style="--h:${Math.max(4, r * 100).toFixed(1)}%;--o:${r > 0 ? 1 : 0.35}"></i>`;
+    }).join('');
+    return `${title}
+        <div class="ctxkit_rows">
+            ${line('上次请求', cache.last, '产生最新这条回复的请求里，从缓存读取的输入 token 占比')}
+            ${line(`最近 ${cache.recent.n} 次`, cache.recent, '按 token 加权：命中总数 / 输入总数')}
+            ${cache.all.n > cache.recent.n ? line(`本聊天全部 ${cache.all.n} 次`, cache.all, '按 token 加权：命中总数 / 输入总数') : ''}
+        </div>
+        ${cache.trend.length > 1 ? `<div class="ctxkit_spark" title="最近 ${cache.trend.length} 次请求的命中率，左旧右新">${bars}</div>` : ''}
+        <div class="ctxkit_hint">只有和上次请求开头一致的部分能命中。压缩、编辑摘要、换预设或世界书条目变化后，下一次命中率会掉下来，属于正常现象。</div>`;
+}
+
 function row(color, label, value, total, { muted = false, title = '' } = {}) {
     return `<div class="ctxkit_r${muted ? ' ctxkit_muted' : ''}"${title ? ` title="${escapeHtml(title)}"` : ''}>
         <i class="ctxkit_sw" style="--c:${color}"></i><span class="ctxkit_nm">${label}</span>
@@ -115,6 +182,7 @@ function settingsSection(m) {
             ${line('总结前去掉 HTML', tog('stripHtml'), '状态栏、样式代码等')}
             <div class="ctxkit_sgroup">显示</div>
             ${line('输入框上方显示用量条', tog('showBar'))}
+            ${line('用量条上显示缓存命中率', tog('showCache'), '上次请求的命中率')}
             ${line('打开聊天时自动统计', tog('refreshOnOpen'), '本地预演，不发请求')}
             <div class="ctxkit_sgroup">防误滑</div>
             ${line('消息上的横向滑动', sel('swipeGuard', [['generate', '禁止滑动生成'], ['all', '全部禁用'], ['off', '不拦截']]))}
@@ -142,6 +210,7 @@ function countRow(label, count, { danger = false } = {}) {
  * @param {number} m.truncated
  * @param {{text:string, count:number}|null} m.summary
  * @param {boolean} m.summaryMissing
+ * @param {ReturnType<typeof computeCacheStats>} m.cache
  */
 export function renderDetails(m) {
     const u = m.usage;
@@ -229,6 +298,7 @@ export function renderDetails(m) {
                 ${countRow('手动隐藏的消息', m.stats.hidden)}
                 ${countRow('被截断未发送的消息', m.truncated, { danger: true })}
             </div>
+            ${cacheSection(m.cache)}
             ${summary}
             ${settingsSection(m)}
             <div class="ctxkit_links">

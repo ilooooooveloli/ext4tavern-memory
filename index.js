@@ -3,8 +3,9 @@
 //  2. 手动 / 自动压缩上下文（旧消息 → 摘要 + 隐藏，可撤销，/compact）
 //  3. 防误滑：屏蔽"在消息上横向滑动触发重新生成"，箭头点击不受影响
 //  4. 回复定位：AI 回复完自动回到这条回复的开头（或输出时就停在开头）
+//  5. 提示词缓存命中率（读 TauriTavern 写在每条回复上的 extra.prompt_cache）
 
-import { COLORS, fmt, renderDetails, thresholdOf, parseThreshold } from './ui.js';
+import { COLORS, fmt, fmtRate, rateOf, computeCacheStats, renderDetails, thresholdOf, parseThreshold } from './ui.js';
 
 // 内部模块用容错的动态导入：即使某个版本改了导出名，插件其余功能（如防误滑）照常工作。
 let scriptMod = {};
@@ -39,6 +40,7 @@ const DEFAULT_TEMPLATE = '[此前剧情摘要（更早的消息已被压缩）]\
 
 const defaults = {
     showBar: true,
+    showCache: true,
     refreshOnOpen: true,
     swipeGuard: 'generate', // off | generate | all
     swipeToast: true,
@@ -263,7 +265,7 @@ function ensureBar() {
     bar = document.createElement('div');
     bar.id = 'ctxkit_bar';
     bar.title = '点击查看上下文详情 / 压缩';
-    bar.innerHTML = '<span class="ctxkit_label"></span><div class="ctxkit_meter ctxkit_meter_mini"></div><span class="ctxkit_frac"></span>';
+    bar.innerHTML = '<span class="ctxkit_label"></span><div class="ctxkit_meter ctxkit_meter_mini"></div><span class="ctxkit_frac"></span><span class="ctxkit_cache"></span>';
     bar.addEventListener('click', () => showDetails());
     sheld.prepend(bar);
     return bar;
@@ -282,6 +284,7 @@ function renderBar() {
     const label = bar.querySelector('.ctxkit_label');
     const meter = bar.querySelector('.ctxkit_meter');
     const frac = bar.querySelector('.ctxkit_frac');
+    renderCacheTag(bar.querySelector('.ctxkit_cache'), s);
     const compressed = Boolean(getMeta()?.summary);
     const tag = compressed ? (lastUsage?.summaryFound === false ? ' · ⚠摘要未注入' : ' · 已压缩') : '';
 
@@ -306,6 +309,19 @@ function renderBar() {
     frac.textContent = `${fmt(u.used)} / ${fmt(total)}${tag}`;
 }
 
+/** 用量条上的"缓存 xx%"：只看最新一条回复，没有数据就不显示。和 lastUsage 无关，切换聊天时也会立刻更新。 */
+function renderCacheTag(el, s) {
+    if (!el) return;
+    const last = s.showCache ? computeCacheStats(ctx().chat)?.last : null;
+    if (!last) {
+        el.textContent = '';
+        el.removeAttribute('title');
+        return;
+    }
+    el.textContent = `· 缓存 ${fmtRate(rateOf(last))}`;
+    el.title = `上次请求的提示词缓存命中：${fmt(last.cached)} / ${fmt(last.input)} token`;
+}
+
 function detailsModel(settingsOpen = false) {
     const s = settings();
     const meta = getMeta();
@@ -321,6 +337,7 @@ function detailsModel(settingsOpen = false) {
         truncated: getTruncatedCount(),
         summary: meta?.summary ? { text: meta.summary, count: meta.history.length } : null,
         summaryMissing: Boolean(lastUsage && meta?.summary && lastUsage.summaryFound === false),
+        cache: computeCacheStats(ctx().chat),
     };
 }
 
@@ -610,6 +627,7 @@ async function editSummary() {
 }
 
 async function onGenerationEnded() {
+    renderBar(); // 新回复带来了新的缓存数据
     if (!realGenerating) return;
     realGenerating = false;
     if (!hasChat()) return;
@@ -792,7 +810,7 @@ function settingsHtml() {
 <div class="ctxkit_settings">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>Context Kit · 上下文统计 / 压缩 / 防误滑 / 回复定位</b>
+      <b>Context Kit · 上下文统计 / 压缩 / 防误滑 / 回复定位 / 缓存命中</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -806,6 +824,7 @@ function settingsHtml() {
       <h4>上下文统计</h4>
       <label class="checkbox_label"><input type="checkbox" data-key="showBar"> 在输入框上方显示用量条</label>
       <label class="checkbox_label"><input type="checkbox" data-key="refreshOnOpen"> 打开聊天时自动预演统计（不发请求）</label>
+      <label class="checkbox_label"><input type="checkbox" data-key="showCache"> 用量条上显示上次请求的提示词缓存命中率</label>
 
       <h4>压缩</h4>
       <label>保留最近多少条消息不压缩 <input class="text_pole" type="number" min="0" data-key="keepMessages"></label>
@@ -902,7 +921,7 @@ function bindSettings() {
         }
         ctx().saveSettingsDebounced();
         if (key.startsWith('inject')) applyInjection();
-        if (['showBar', 'autoPercent', 'autoTokens', 'autoMode'].includes(key)) renderBar();
+        if (['showBar', 'showCache', 'autoPercent', 'autoTokens', 'autoMode'].includes(key)) renderBar();
     });
 
     $root.on('click', '[data-act]', function () {
@@ -994,7 +1013,7 @@ function init() {
         es.on(et.GROUP_WRAPPER_STARTED, (e) => beginHeadRound(e?.type, { group: true }));
         es.on(et.GROUP_WRAPPER_FINISHED, () => finishHeadRound());
     }
-    es.on(et.GENERATION_STOPPED, () => { realGenerating = false; });
+    es.on(et.GENERATION_STOPPED, () => { realGenerating = false; renderBar(); });
     es.on(et.CHAT_CHANGED, () => {
         lastUsage = null;
         realGenerating = false;
@@ -1005,7 +1024,9 @@ function init() {
         renderBar();
         if (settings().refreshOnOpen && hasChat()) scheduleRefresh(1200);
     });
-    es.on(et.MESSAGE_DELETED, () => { if (hasChat()) scheduleRefresh(1500); });
+    es.on(et.MESSAGE_DELETED, () => { renderBar(); if (hasChat()) scheduleRefresh(1500); });
+    // 切换 swipe 会换成另一次请求的缓存数据
+    if (et.MESSAGE_SWIPED) es.on(et.MESSAGE_SWIPED, () => renderBar());
 
     applyInjection();
     renderBar();

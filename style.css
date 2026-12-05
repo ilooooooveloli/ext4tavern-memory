@@ -65,6 +65,17 @@
     opacity: 0.8;
 }
 
+#ctxkit_bar .ctxkit_cache {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    opacity: 0.8;
+    margin-left: -4px;
+}
+
+#ctxkit_bar .ctxkit_cache:empty {
+    display: none;
+}
+
 #ctxkit_bar[data-level="warn"] .ctxkit_label {
     color: #e0a83a;
 }
@@ -470,4 +481,29 @@
 .ctxkit_btnrow .menu_button {
     flex: 1 1 auto;
     white-space: nowrap;
+}
+
+/* ---------- 提示词缓存 ---------- */
+.ctxkit_panel > .ctxkit_cache_title {
+    margin: 0 0 10px;
+}
+
+.ctxkit_spark {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 28px;
+    margin: -12px 0 0;
+    padding-bottom: 1px;
+    border-bottom: 1px solid var(--ctxkit-faint);
+}
+
+.ctxkit_spark > i {
+    flex: 1 1 0;
+    max-width: 14px;
+    height: var(--h);
+    min-height: 2px;
+    border-radius: 2px 2px 0 0;
+    background: #3fb39b;
+    opacity: var(--o);
 }
