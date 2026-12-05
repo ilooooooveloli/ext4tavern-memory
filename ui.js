@@ -178,6 +178,8 @@ function settingsSection(m) {
             ${line('保留最近原文', num('keepMessages', '条', 'min="0" step="1"'), '这些消息不会被压缩')}
             ${line('摘要目标长度', num('summaryWords', '字', 'min="50" step="50"'))}
             ${line('摘要最大回复', num('summaryResponseLength', 'token', 'min="0" step="100"'), '0 = 用预设的回复长度')}
+            ${line('单次最多送入', num('chunkTokens', 'token', 'min="0" step="1000"'), '超过就分几次总结，0 = 按上下文上限')}
+            ${line('单次请求超时', num('summaryTimeout', '秒', 'min="0" step="30"'), '超时自动取消，0 = 一直等')}
             ${line('压缩前让我确认摘要', tog('reviewSummary'))}
             ${line('总结前去掉 HTML', tog('stripHtml'), '状态栏、样式代码等')}
             <div class="ctxkit_sgroup">显示</div>

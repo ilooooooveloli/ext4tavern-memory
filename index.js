@@ -48,6 +48,8 @@ const defaults = {
     keepMessages: 10,
     summaryWords: 1000,
     summaryResponseLength: 2000,
+    summaryTimeout: 300, // 单次总结请求最多等多少秒，0 = 不限
+    chunkTokens: 60000, // 单次总结请求最多送入多少 token 的对话，0 = 按上下文上限
     reviewSummary: true,
     stripHtml: true,
     autoMode: 'notify', // off | notify | auto
@@ -66,6 +68,7 @@ let lastUsage = null;
 let armed = null;            // 最近一次 GENERATION_STARTED 的 { type, dryRun }
 let realGenerating = false;  // 正在进行真实（非 dry-run、非 quiet）生成
 let compacting = false;
+let compactRun = null;       // 正在进行的压缩：{ cancel(reason) }
 let notifiedForChat = null;
 let refreshTimer = null;
 let lastSwipeToast = 0;
@@ -422,7 +425,31 @@ function formatMessage(m) {
     return `${name}: ${text}`;
 }
 
-async function buildChunks(indices, prevSummary) {
+/** 只用来分段，近似即可：对话补全走一次批量统计，否则分批并发，都失败就按字数估算。 */
+async function countLines(lines, onProgress) {
+    const c = ctx();
+    const estimate = line => Math.ceil(line.length * 1.2);
+    if (c.mainApi === 'openai' && typeof tokenizerMod.countOpenAIMessageTokensBatchAsync === 'function') {
+        try {
+            onProgress?.(0, lines.length);
+            const counts = await tokenizerMod.countOpenAIMessageTokensBatchAsync(lines.map(content => ({ role: 'user', content })));
+            if (Array.isArray(counts) && counts.length === lines.length) return counts.map((n, k) => Number(n) || estimate(lines[k]));
+        } catch (e) {
+            console.warn(LOG, 'batch token count failed, falling back', e);
+        }
+    }
+    const counts = new Array(lines.length);
+    const STEP = 32;
+    for (let k = 0; k < lines.length; k += STEP) {
+        onProgress?.(k, lines.length);
+        const part = lines.slice(k, k + STEP);
+        const res = await Promise.all(part.map(line => c.getTokenCountAsync(line).catch(() => estimate(line))));
+        res.forEach((n, j) => { counts[k + j] = Number(n) || estimate(part[j]); });
+    }
+    return counts;
+}
+
+async function buildChunks(indices, prevSummary, onProgress) {
     const c = ctx();
     const s = settings();
     const maxCtx = getMaxCtx() || 8192;
@@ -430,15 +457,19 @@ async function buildChunks(indices, prevSummary) {
     const overhead = (await c.getTokenCountAsync(String(s.prompt) + String(s.systemPrompt))) + 200;
     const prevTok = prevSummary ? await c.getTokenCountAsync(prevSummary) : 0;
     const summaryReserve = Math.max(prevTok, Math.round(Number(s.summaryWords || 1000) * 1.5));
-    const budget = Math.max(1000, Math.floor((maxCtx - respLen - overhead - summaryReserve) * 0.9));
+    let budget = Math.max(1000, Math.floor((maxCtx - respLen - overhead - summaryReserve) * 0.9));
+    // 上下文很大的模型会把全部旧消息塞进一次请求，非流式请求可能要等很久甚至被中转断开，所以单次封顶。
+    if (Number(s.chunkTokens) > 0) budget = Math.min(budget, Math.max(1000, Number(s.chunkTokens)));
+
+    const lines = indices.map(i => formatMessage(c.chat[i])).filter(Boolean);
+    const counts = await countLines(lines, onProgress);
 
     const chunks = [];
     let cur = [];
     let curTok = 0;
-    for (const i of indices) {
-        const line = formatMessage(c.chat[i]);
-        if (!line) continue;
-        const t = await c.getTokenCountAsync(line);
+    for (let k = 0; k < lines.length; k++) {
+        const line = lines[k];
+        const t = counts[k];
         if (cur.length && curTok + t > budget) {
             chunks.push(cur.join('\n\n'));
             cur = [];
@@ -475,6 +506,104 @@ function applyInjection() {
     c.setExtensionPrompt(PROMPT_KEY, value, Number(s.injectPosition), Number(s.injectDepth), false, Number(s.injectRole));
 }
 
+function fmtElapsed(ms) {
+    const sec = Math.max(0, Math.round(ms / 1000));
+    const m = Math.floor(sec / 60);
+    return m ? `${m} 分 ${String(sec % 60).padStart(2, '0')} 秒` : `${sec} 秒`;
+}
+
+/** generateRaw 会监听 GENERATION_STOPPED 并中止自己的请求（和点"停止"按钮一样）。 */
+function abortGenerateRaw() {
+    try {
+        const c = ctx();
+        const et = c.eventTypes ?? c.event_types;
+        Promise.resolve(c.eventSource.emit(et.GENERATION_STOPPED)).catch(() => { });
+    } catch (e) {
+        console.warn(LOG, 'abort failed', e);
+    }
+}
+
+/**
+ * 一次压缩的进度提示 + 取消 / 超时。
+ * 取消时既发中止事件断开请求，也直接让正在等的那一步失败——即使请求不理会中止，压缩也一定能退出。
+ */
+function startCompactRun() {
+    let toast = null;
+    let text = '';
+    let since = Date.now();
+    let showTimer = false;
+    let current = null; // 正在等的那一步的 reject
+    const tick = setInterval(() => { if (showTimer) render(); }, 1000);
+
+    function render() {
+        if (run.ended) return;
+        if (!toast || !document.body.contains(toast[0])) {
+            // 消息不能为空，否则 toastr 不会生成 .toast-message
+            toast = toastr.info(text || '…', 'Context Kit', {
+                timeOut: 0, extendedTimeOut: 0, tapToDismiss: false,
+                onclick: () => run.cancel(),
+            });
+        }
+        const msg = toast?.find('.toast-message');
+        if (!msg?.length) return;
+        const line = document.createElement('div');
+        line.textContent = showTimer ? `${text} 已等待 ${fmtElapsed(Date.now() - since)}` : text;
+        const hint = document.createElement('small');
+        hint.textContent = run.cancelReason ? '' : '点这里取消';
+        msg.empty().append(line, hint);
+    }
+
+    const run = {
+        ended: false,
+        cancelReason: null,
+        cancelledByUser: false,
+        stage(msg, { timer = false } = {}) {
+            text = msg;
+            showTimer = timer;
+            since = Date.now();
+            render();
+        },
+        /** 等一个 promise；取消或超时会让它立刻失败。 */
+        wait(promise, timeout = null) {
+            if (run.cancelReason) return Promise.reject(new Error(run.cancelReason));
+            return new Promise((resolve, reject) => {
+                let settled = false;
+                let to = null;
+                const finish = (fn, v) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(to);
+                    if (current === fail) current = null;
+                    fn(v);
+                };
+                const fail = err => finish(reject, err);
+                current = fail;
+                if (timeout) to = setTimeout(() => run.cancel(timeout.reason, false), timeout.ms);
+                Promise.resolve(promise).then(v => finish(resolve, v), fail);
+            });
+        },
+        cancel(reason = '已取消压缩', byUser = true) {
+            if (run.ended || run.cancelReason) return;
+            run.cancelReason = reason;
+            run.cancelledByUser = byUser;
+            text = '正在取消…';
+            showTimer = false;
+            render();
+            abortGenerateRaw();
+            current?.(new Error(reason));
+        },
+        end() {
+            if (run.ended) return;
+            run.ended = true;
+            clearInterval(tick);
+            if (toast) toastr.clear(toast);
+            if (compactRun === run) compactRun = null;
+        },
+    };
+    compactRun = run;
+    return run;
+}
+
 /**
  * 压缩：把"最近 keep 条以外"的可见消息总结成摘要，然后隐藏它们（不删除）。
  * 被隐藏的消息不再发送给模型，摘要通过扩展提示词注入。
@@ -482,7 +611,9 @@ function applyInjection() {
 async function compact({ keep, auto = false } = {}) {
     const c = ctx();
     const s = settings();
-    if (compacting) return toastr.info('正在压缩中…');
+    if (compacting) {
+        return toastr.info('正在压缩中…卡住了的话点这里取消', 'Context Kit', { onclick: () => compactRun?.cancel() });
+    }
     if (!hasChat()) return toastr.info('请先打开一个聊天');
     if (isBusy()) return toastr.warning('正在生成回复，请等生成结束后再压缩');
 
@@ -508,23 +639,24 @@ async function compact({ keep, auto = false } = {}) {
 
     compacting = true;
     c.deactivateSendButtons?.();
-    let progress = toastr.info('正在生成摘要…', 'Context Kit', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false });
+    const run = startCompactRun();
     try {
         const meta = getMeta();
         const prev = String(meta?.summary || '');
-        const chunks = await buildChunks(targets, prev);
+        run.stage('正在整理要压缩的消息…');
+        const chunks = await run.wait(buildChunks(targets, prev, (done, total) => run.stage(`正在统计消息长度（${done}/${total}）…`)));
         let summary = prev;
+        const limit = Math.max(0, Number(s.summaryTimeout) || 0);
         for (let k = 0; k < chunks.length; k++) {
-            if (chunks.length > 1) {
-                toastr.clear(progress);
-                progress = toastr.info(`正在生成摘要（${k + 1}/${chunks.length}）…`, 'Context Kit', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false });
-            }
-            const next = await summarizeOnce(summary, chunks[k]);
+            run.stage(chunks.length > 1 ? `正在生成摘要（${k + 1}/${chunks.length}）…` : '正在生成摘要…', { timer: true });
+            const next = await run.wait(summarizeOnce(summary, chunks[k]), limit
+                ? { ms: limit * 1000, reason: `等了 ${fmtElapsed(limit * 1000)} 还没有返回，已取消。可能是 API / 中转卡住了，或者一次送入的内容太多；可以在设置里调小"单次最多送入"或调大"单次请求超时"。` }
+                : null);
             if (ctx().getCurrentChatId() !== chatId) throw new Error('聊天已切换，压缩已取消');
             if (!next) throw new Error('模型返回了空摘要（可能被拒绝或回复长度太短）');
             summary = next;
         }
-        toastr.clear(progress);
+        run.end();
 
         // 自动模式不经人工确认：过短的输出多半是拒答或报错，不应用。
         if (auto && summary.length < Math.min(60, Number(s.summaryWords) / 4)) {
@@ -571,9 +703,10 @@ async function compact({ keep, auto = false } = {}) {
         scheduleRefresh(300);
     } catch (e) {
         console.error(LOG, e);
-        toastr.error(String(e?.message || e), '压缩失败');
+        if (run.cancelledByUser) toastr.info('已取消压缩，本次没有任何改动', 'Context Kit');
+        else toastr.error(String(e?.message || e), '压缩失败', { timeOut: 15000 });
     } finally {
-        toastr.clear(progress);
+        run.end();
         compacting = false;
         c.activateSendButtons?.();
     }
@@ -830,6 +963,8 @@ function settingsHtml() {
       <label>保留最近多少条消息不压缩 <input class="text_pole" type="number" min="0" data-key="keepMessages"></label>
       <label>摘要目标长度（字） <input class="text_pole" type="number" min="50" step="50" data-key="summaryWords"></label>
       <label>摘要请求的最大回复 token（0 = 用预设的） <input class="text_pole" type="number" min="0" step="100" data-key="summaryResponseLength"></label>
+      <label>单次总结最多送入多少 token 的对话，超过就分几次（0 = 按上下文上限） <input class="text_pole" type="number" min="0" step="1000" data-key="chunkTokens"></label>
+      <label>单次总结请求最多等多少秒，超时自动取消（0 = 一直等） <input class="text_pole" type="number" min="0" step="30" data-key="summaryTimeout"></label>
       <label class="checkbox_label"><input type="checkbox" data-key="reviewSummary"> 手动压缩后先让我确认 / 修改摘要</label>
       <label class="checkbox_label"><input type="checkbox" data-key="stripHtml"> 总结前去掉消息里的 HTML 标签（状态栏等）</label>
       <label>上下文快满时
